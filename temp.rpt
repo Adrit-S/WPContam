@@ -1,0 +1,93 @@
+  Page 1                                    Mon Apr 13 21:51:46 2026
+
+  ******************************************************************
+  *                           E P A N E T                          *
+  *                   Hydraulic and Water Quality                  *
+  *                   Analysis for Pipe Networks                   *
+  *                         Version 2.2                            *
+  ******************************************************************
+  
+  Analysis begun Mon Apr 13 21:51:46 2026
+
+   
+  Hydraulic Status:
+  -----------------------------------------------------------------------
+     0:00:00: Balanced after 5 trials
+     0:00:00: Reservoir River is emptying
+     0:00:00: Reservoir Lake is emptying
+     0:00:00: Tank 1 is filling at 13.10 ft
+     0:00:00: Tank 2 is emptying at 23.50 ft
+     0:00:00: Tank 3 is filling at 29.00 ft
+   
+     1:00:00: Balanced after 3 trials
+   
+     2:00:00: Balanced after 3 trials
+   
+     3:00:00: Balanced after 2 trials
+   
+     3:10:58: Balanced after 6 trials
+     3:10:58: Tank 2 is filling at 18.26 ft
+     3:10:58: Tank 3 is closed at 35.50 ft
+     3:10:58: Pipe 20 changed from open to temporarily closed
+   
+     4:00:00: Balanced after 3 trials
+   
+     4:44:37: Balanced after 6 trials
+     4:44:37: Tank 1 is closed at 32.10 ft
+     4:44:37: Pipe 40 changed from open to temporarily closed
+   
+     5:00:00: Balanced after 3 trials
+   
+     6:00:00: Balanced after 3 trials
+   
+     6:09:44: Balanced after 6 trials
+     6:09:44: Tank 2 is closed at 40.30 ft
+     6:09:44: Pipe 50 changed from open to temporarily closed
+   
+     7:00:00: Balanced after 3 trials
+   
+     8:00:00: Balanced after 2 trials
+   
+     9:00:00: Balanced after 4 trials
+   
+    10:00:00: Balanced after 2 trials
+   
+    11:00:00: Balanced after 3 trials
+   
+    12:00:00: Balanced after 2 trials
+   
+    13:00:00: Balanced after 2 trials
+   
+    14:00:00: Balanced after 2 trials
+   
+    15:00:00: Balanced after 2 trials
+   
+    16:00:00: Balanced after 3 trials
+   
+    17:00:00: Balanced after 2 trials
+   
+    18:00:00: Balanced after 2 trials
+   
+    19:00:00: Balanced after 2 trials
+   
+    20:00:00: Balanced after 3 trials
+   
+    21:00:00: Balanced after 2 trials
+   
+    22:00:00: Balanced after 3 trials
+   
+    23:00:00: Balanced after 3 trials
+   
+    24:00:00: Balanced after 3 trials
+   
+  Water Quality Mass Balance (mg)
+  ================================
+  Initial Mass:      0.00000e+000
+  Mass Inflow:       7.20000e+011
+  Mass Outflow:      5.83420e+011
+  Mass Reacted:      0.00000e+000
+  Final Mass:        1.36580e+011
+  Mass Ratio:         1.00000
+  ================================
+
+  Analysis ended Mon Apr 13 21:51:46 2026
