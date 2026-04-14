@@ -5,32 +5,19 @@ import warnings
 
 warnings.filterwarnings("ignore")
 
+#Contamination Sim
 
-# =========================
-# CONTAMINATION SIMULATION
-# =========================
 def simulate_contamination(inp_file, sensor_nodes, all_nodes,
                            num_events=10, sim_duration=24 * 3600):
-    """
-    For each random contamination event:
-      - Injects contaminant at a random junction using MASS source type
-        (mass injection is independent of local concentration/flow,
-         making it the most reliable injection method)
-      - Contaminant injected only during first 2 hours (realistic spill window)
-      - Records the first time any sensor node exceeds the detection threshold
-      - If no sensor detects within sim_duration, records sim_duration as penalty
 
-    Returns:
-        detection_rate      : fraction of events detected  (0.0 – 1.0)
-        avg_detection_time  : mean time-to-detection in seconds
-    """
     detected_count  = 0
     detection_times = []
 
     # Injection strength and window
-    INJECT_STRENGTH   = 100.0        # mg/min  (MASS source units)
-    INJECT_END        = 2 * 3600     # inject for first 2 hours only
-    DETECT_THRESHOLD  = 0.001        # mg/L  — very sensitive threshold
+    
+    INJECT_STRENGTH   = 100.0        
+    INJECT_END        = 2 * 3600     
+    DETECT_THRESHOLD  = 0.001        
 
     for event_i in range(num_events):
         source_node = random.choice(all_nodes)
@@ -39,7 +26,7 @@ def simulate_contamination(inp_file, sensor_nodes, all_nodes,
         wn.options.time.duration          = sim_duration
         wn.options.quality.parameter      = 'CHEMICAL'
 
-        # Build injection pattern: 1.0 for first INJECT_END seconds, 0 after
+        # Build injection pattern
         pstep      = wn.options.time.pattern_timestep
         n_steps    = int(sim_duration / pstep) + 2
         inject_steps = int(INJECT_END / pstep)
@@ -48,7 +35,6 @@ def simulate_contamination(inp_file, sensor_nodes, all_nodes,
         pat_name = f'src_pat_{event_i}'
         wn.add_pattern(pat_name, multipliers)
 
-        # MASS injection: mg/min delivered regardless of pressure/concentration
         wn.add_source(f'src_{event_i}', source_node, 'MASS', INJECT_STRENGTH, pat_name)
 
         sim = wntr.sim.EpanetSimulator(wn)
@@ -82,9 +68,8 @@ def simulate_contamination(inp_file, sensor_nodes, all_nodes,
     return detection_rate, avg_detection_time
 
 
-# =========================
-# FITNESS FUNCTION
-# =========================
+# Fitness 
+
 def fitness(inp_file, sensor_nodes, all_nodes, num_events=10, sim_duration=24 * 3600):
     detection_rate, avg_time = simulate_contamination(
         inp_file, sensor_nodes, all_nodes,
@@ -96,9 +81,8 @@ def fitness(inp_file, sensor_nodes, all_nodes, num_events=10, sim_duration=24 * 
     return score, detection_rate, avg_time
 
 
-# =========================
-# GENETIC ALGORITHM
-# =========================
+# Genetic Algorithm
+
 class GeneticAlgorithm:
     def __init__(self, inp_file, k, population_size=20, generations=30,
                  mutation_rate=0.15, num_events=25, sim_duration=24 * 3600):
@@ -119,7 +103,6 @@ class GeneticAlgorithm:
         if k >= len(self.nodes):
             raise ValueError(f"k={k} must be less than number of junctions ({len(self.nodes)})")
 
-    # ------------------------------------------------------------------
     def initialize_population(self):
         return [random.sample(self.nodes, self.k)
                 for _ in range(self.population_size)]
@@ -150,7 +133,6 @@ class GeneticAlgorithm:
                     individual[idx] = random.choice(pool)
         return individual
 
-    # ------------------------------------------------------------------
     def run(self):
         population          = self.initialize_population()
         best_overall        = None
@@ -171,12 +153,10 @@ class GeneticAlgorithm:
             best_idx   = int(np.argmax(fitnesses))
             best_score = fitnesses[best_idx]
 
-            # Update all-time best BEFORE appending to history
             if best_score > best_score_overall:
                 best_score_overall = best_score
                 best_overall       = list(population[best_idx])
 
-            # Track all-time best so the curve is monotonically non-decreasing
             history.append(best_score_overall)
 
             print(f"Gen {gen+1:>3}/{self.generations} | "
@@ -194,18 +174,17 @@ class GeneticAlgorithm:
                 next_population.append(self.mutate(self.crossover(p1, p2)))
                 next_population.append(self.mutate(self.crossover(p2, p1)))
 
-            next_population[0] = list(population[best_idx])   # elitism
+            next_population[0] = list(population[best_idx])   
             population = next_population[:self.population_size]
 
         return best_overall, best_score_overall, history
 
 
-# =========================
-# MAIN
-# =========================
+# Main
+
 if __name__ == "__main__":
     inp_file = "nettest2.inp"
-    k        = 4   # sensors to place
+    k = 4 # sensor count
 
     ga = GeneticAlgorithm(
         inp_file        = inp_file,
