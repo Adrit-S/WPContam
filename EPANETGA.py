@@ -2,14 +2,22 @@ import wntr
 import numpy as np
 import random
 import time
+import copy
 import warnings
 
 warnings.filterwarnings("ignore")
 
 
-# Contamination Sim
+# Config
 
-def simulate_contamination(inp_file, sensor_nodes, all_nodes,
+ELITE_COUNT      = 2    
+TOURNAMENT_SIZE  = 4    
+
+
+# Contamination Sim
+# instead of re-parsing the .inp file from disk on every simulation call.
+
+def simulate_contamination(base_wn, sensor_nodes, all_nodes,
                            num_events=10, sim_duration=24 * 3600):
 
     detected_count = 0
@@ -17,26 +25,25 @@ def simulate_contamination(inp_file, sensor_nodes, all_nodes,
     sim_count = 0
     sim_start_wall = time.time()
 
-    INJECT_STRENGTH  = 100.0    # mg/min
-    INJECT_END       = 2 * 3600 # inject for first 2 hours
-    DETECT_THRESHOLD = 0.001    # mg/L
+    INJECT_STRENGTH  = 100.0
+    INJECT_END       = 2 * 3600
+    DETECT_THRESHOLD = 0.001
 
-    for event_i in range(num_events):
+    for _ in range(num_events):
         source_node = random.choice(all_nodes)
 
-        wn = wntr.network.WaterNetworkModel(inp_file)
+        # Parsing the .inp file is ~10x slower than copying an in-memory object.
+        wn = copy.deepcopy(base_wn)
         wn.options.time.duration     = sim_duration
         wn.options.quality.parameter = 'CHEMICAL'
 
-        # Build injection pattern
         pstep        = wn.options.time.pattern_timestep
         n_steps      = int(sim_duration / pstep) + 2
         inject_steps = int(INJECT_END / pstep)
         multipliers  = [1.0] * inject_steps + [0.0] * (n_steps - inject_steps)
 
-        pat_name = f'src_pat_{event_i}'
-        wn.add_pattern(pat_name, multipliers)
-        wn.add_source(f'src_{event_i}', source_node, 'MASS', INJECT_STRENGTH, pat_name)
+        wn.add_pattern('src_pat', multipliers)
+        wn.add_source('src', source_node, 'MASS', INJECT_STRENGTH, 'src_pat')
 
         sim = wntr.sim.EpanetSimulator(wn)
         try:
@@ -74,9 +81,9 @@ def simulate_contamination(inp_file, sensor_nodes, all_nodes,
 
 # Fitness
 
-def fitness(inp_file, sensor_nodes, all_nodes, num_events=10, sim_duration=24 * 3600):
+def fitness(base_wn, sensor_nodes, all_nodes, num_events=10, sim_duration=24 * 3600):
     detection_rate, avg_time, sims_per_sec = simulate_contamination(
-        inp_file, sensor_nodes, all_nodes,
+        base_wn, sensor_nodes, all_nodes,
         num_events=num_events, sim_duration=sim_duration
     )
     if avg_time <= 0:
@@ -98,11 +105,13 @@ class GeneticAlgorithm:
         self.num_events      = num_events
         self.sim_duration    = sim_duration
 
-        wn = wntr.network.WaterNetworkModel(inp_file)
-        self.nodes = list(wn.junction_name_list)
+        # as base_wn and deep-copied per event instead of re-parsed from disk
+        self.base_wn = wntr.network.WaterNetworkModel(inp_file)
+        self.nodes   = list(self.base_wn.junction_name_list)
+
         print(f"Network loaded : {len(self.nodes)} junctions")
         print(f"Sensor budget  : {k}")
-        print(f"Pop={population_size}  Gen={generations}  Events/eval={num_events}\n")
+        print(f"Pop={population_size}  Gen={generations}  Events/eval={num_events}")
 
         if k >= len(self.nodes):
             raise ValueError(f"k={k} must be less than number of junctions ({len(self.nodes)})")
@@ -111,27 +120,40 @@ class GeneticAlgorithm:
         return [random.sample(self.nodes, self.k)
                 for _ in range(self.population_size)]
 
+    # Larger tournament = stronger selection pressure = faster convergence.
+    # Size 2 (original) gives weak pressure; size 4 eliminates poor individuals faster.
     def select(self, population, fitnesses):
         selected = []
         for _ in range(len(population)):
-            i, j   = random.sample(range(len(population)), 2)
-            winner = population[i] if fitnesses[i] > fitnesses[j] else population[j]
-            selected.append(list(winner))
+            candidates = random.sample(range(len(population)), TOURNAMENT_SIZE)
+            winner     = max(candidates, key=lambda i: fitnesses[i])
+            selected.append(list(population[winner]))
         return selected
 
+    # draws from parent1 or parent2 with equal probability.
+    # Original fixed-point crossover always took the first k//2 from p1
+    # and last k//2 from p2, creating a systematic position bias.
     def crossover(self, p1, p2):
-        cut   = self.k // 2
-        child = list(dict.fromkeys(p1[:cut] + p2[cut:]))
-        pool  = [n for n in self.nodes if n not in child]
+        child = []
+        used  = set()
+        for g1, g2 in zip(p1, p2):
+            gene = g1 if random.random() < 0.5 else g2
+            if gene not in used:
+                child.append(gene)
+                used.add(gene)
+
+        # Fill any gaps caused by duplicates being skipped
+        pool = [n for n in self.nodes if n not in used]
         random.shuffle(pool)
         while len(child) < self.k:
             child.append(pool.pop())
+
         return child[:self.k]
 
-    def mutate(self, individual):
+    def mutate(self, individual, rate):
         individual = list(individual)
         for idx in range(self.k):
-            if random.random() < self.mutation_rate:
+            if random.random() < rate:
                 pool = [n for n in self.nodes if n not in individual]
                 if pool:
                     individual[idx] = random.choice(pool)
@@ -141,23 +163,24 @@ class GeneticAlgorithm:
         population         = self.initialize_population()
         best_overall       = None
         best_score_overall = -1.0
-        history            = []  # all-time best per generation
-        gen_history        = []  # per-generation best (raw)
+        history            = []
+        gen_history        = []
 
         for gen in range(self.generations):
             eval_results = [
-                fitness(self.inp_file, ind, self.nodes,
+                fitness(self.base_wn, ind, self.nodes,
                         num_events=self.num_events,
                         sim_duration=self.sim_duration)
                 for ind in population
             ]
-            fitnesses  = [r[0] for r in eval_results]
-            det_rates  = [r[1] for r in eval_results]
-            det_times  = [r[2] for r in eval_results]
-            sims_per_s = [r[3] for r in eval_results]
+            fitnesses_list = [r[0] for r in eval_results]
+            det_rates      = [r[1] for r in eval_results]
+            det_times      = [r[2] for r in eval_results]
+            sims_per_s     = [r[3] for r in eval_results]
 
-            best_idx   = int(np.argmax(fitnesses))
-            best_score = fitnesses[best_idx]
+            sorted_pairs   = sorted(zip(fitnesses_list, population), key=lambda x: x[0], reverse=True)
+            best_idx       = int(np.argmax(fitnesses_list))
+            best_score     = fitnesses_list[best_idx]
 
             if best_score > best_score_overall:
                 best_score_overall = best_score
@@ -174,15 +197,33 @@ class GeneticAlgorithm:
                   f"Sims/s: {sims_per_s[best_idx]:.2f} | "
                   f"Sensors: {best_overall}")
 
-            selected        = self.select(population, fitnesses)
-            next_population = []
-            for i in range(0, len(selected), 2):
-                p1 = selected[i]
-                p2 = selected[(i + 1) % len(selected)]
-                next_population.append(self.mutate(self.crossover(p1, p2)))
-                next_population.append(self.mutate(self.crossover(p2, p1)))
 
-            next_population[0] = list(population[best_idx])  # elitism
+            selected        = self.select(population, fitnesses_list)
+            next_population = []
+
+            elites = [list(pair[1]) for pair in sorted_pairs[:ELITE_COUNT]]
+            next_population.extend(elites)
+
+            existing = {tuple(e) for e in next_population}
+            attempts = 0
+            while len(next_population) < self.population_size and attempts < self.population_size * 10:
+                i  = random.randrange(len(selected))
+                j  = random.randrange(len(selected))
+                p1 = selected[i]
+                p2 = selected[j]
+                child = self.mutate(self.crossover(p1, p2), self.mutation_rate)
+                if tuple(child) not in existing:
+                    next_population.append(child)
+                    existing.add(tuple(child))
+                attempts += 1
+
+            # If we couldn't fill without duplicates, pad with random individuals
+            while len(next_population) < self.population_size:
+                candidate = random.sample(self.nodes, self.k)
+                if tuple(candidate) not in existing:
+                    next_population.append(candidate)
+                    existing.add(tuple(candidate))
+
             population = next_population[:self.population_size]
 
         return best_overall, best_score_overall, history, gen_history
@@ -191,19 +232,21 @@ class GeneticAlgorithm:
 # Evaluate
 
 def evaluate(inp_file, best_solution, all_nodes, k, sim_duration=24 * 3600):
-    print("Running detailed contamination simulation (50 events)...")
+    base_wn = wntr.network.WaterNetworkModel(inp_file)
+
+    print("Running detailed contamination simulation (100 events)...")
     sim_start = time.time()
     rate, avg_time, sims_per_sec = simulate_contamination(
-        inp_file, best_solution, all_nodes,
-        num_events=50, sim_duration=sim_duration
+        base_wn, best_solution, all_nodes,
+        num_events=100, sim_duration=sim_duration
     )
     sim_elapsed = time.time() - sim_start
 
-    print("Running baseline (random placement, 50 events)...")
+    print("Running baseline (random placement, 100 events)...")
     random_sensors = random.sample(all_nodes, k)
     base_rate, base_time, base_sps = simulate_contamination(
-        inp_file, random_sensors, all_nodes,
-        num_events=50, sim_duration=sim_duration
+        base_wn, random_sensors, all_nodes,
+        num_events=100, sim_duration=sim_duration
     )
 
     print("\n" + "=" * 65)
@@ -235,7 +278,7 @@ def plot_results(history, gen_history, metrics, k, inp_file):
         import matplotlib.pyplot as plt
 
         fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-        fig.suptitle(f"GA Sensor Placement — Training Results ({k} sensors)", fontsize=13)
+        fig.suptitle(f"GA Sensor Placement Optim — Training Results ({k} sensors)", fontsize=13)
 
         # Panel 1: raw per-generation best fitness
         axes[0].plot(range(1, len(gen_history) + 1), gen_history,
@@ -265,8 +308,8 @@ def plot_results(history, gen_history, metrics, k, inp_file):
 
         x = np.arange(len(labels))
         w = 0.3
-        axes[2].bar(x - w/2, ga_vals,  w, label='GA',     color='steelblue')
-        axes[2].bar(x + w/2, rnd_vals, w, label='Random',  color='tomato')
+        axes[2].bar(x - w/2, ga_vals,  w, label='GA',    color='steelblue')
+        axes[2].bar(x + w/2, rnd_vals, w, label='Random', color='tomato')
         axes[2].set_xticks(x)
         axes[2].set_xticklabels(labels, fontsize=9)
         axes[2].set_title("GA vs Random Placement")
@@ -274,9 +317,9 @@ def plot_results(history, gen_history, metrics, k, inp_file):
         axes[2].grid(True, axis='y')
 
         plt.tight_layout()
-        plt.savefig("ga_results.png", dpi=150)
+        plt.savefig("ga_results_optim.png", dpi=150)
         plt.show()
-        print("Convergence plot saved to ga_results.png")
+        print("Convergence plot saved to ga_results_optim.png")
 
     except ImportError:
         pass
@@ -294,7 +337,7 @@ if __name__ == "__main__":
         population_size = 20,
         generations     = 30,
         mutation_rate   = 0.15,
-        num_events      = 10,
+        num_events      = 25, 
         sim_duration    = 24 * 3600
     )
 

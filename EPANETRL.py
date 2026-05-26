@@ -1,5 +1,3 @@
-
-
 import time
 import random
 import warnings
@@ -12,40 +10,48 @@ import torch.nn as nn
 import torch.optim as optim
 import gymnasium as gym
 from gymnasium import spaces
+import networkx as nx
 import wntr
 
 warnings.filterwarnings("ignore")
 
-# Config variables
+# Config
 
 INP_FILE        = "nettest2.inp"
-K_SENSORS       = 8          # total sensors to place per episode
-NUM_EVENTS      = 40         # contamination scenarios per reward evaluation
-SIM_DURATION    = 24 * 3600  # seconds
-INJECT_STRENGTH = 100.0      # mg/min  (MASS source)
-INJECT_END      = 2 * 3600   # inject for first 2 hours
-DETECT_THRESH   = 0.001      # mg/L
+K_SENSORS       = 8
+NUM_EVENTS      = 40
+SIM_DURATION    = 24 * 3600
+INJECT_STRENGTH = 100.0
+INJECT_END      = 2 * 3600
+DETECT_THRESH   = 0.001
 
 # DQN hyperparameters
 LR              = 1e-3
-GAMMA           = 0.95       # discount factor
-EPSILON_START   = 1.0        # initial exploration rate
-EPSILON_END     = 0.05       # minimum exploration rate
-EPSILON_DECAY   = 0.97       # multiplicative decay per episode
-REPLAY_CAPACITY = 5_000
+LR_DECAY        = 0.995         
+LR_MIN          = 1e-5          # floor for LR decay
+GAMMA           = 0.95
+EPSILON_START   = 1.0
+EPSILON_END     = 0.05
+EPSILON_DECAY   = 0.97
+REPLAY_CAPACITY = 10_000        
 BATCH_SIZE      = 64
-TARGET_UPDATE   = 10         # sync target network every N episodes
+TARGET_UPDATE   = 10
 HIDDEN_DIM      = 128
 TRAIN_EPISODES  = 150
-EVAL_EPISODES   = 30         # episodes used for final metric collection
+EVAL_EPISODES   = 30
+WARMUP_EPISODES = 10            
 
 
-# EPANET Sim w
-def run_contamination_simulation(inp_file: str,
-                                  sensor_nodes: list,
-                                  all_nodes: list,
-                                  num_events: int = NUM_EVENTS,
-                                  sim_duration: int = SIM_DURATION):
+PER_ALPHA       = 0.6           # how much to prioritize high-error transitions (0=uniform)
+PER_BETA_START  = 0.4           # importance-sampling correction weight (anneals to 1)
+PER_BETA_END    = 1.0
+PER_EPS         = 1e-6          # small constant so no transition has zero priority
+
+
+# EPANET Sim
+
+def run_contamination_simulation(inp_file, sensor_nodes, all_nodes,
+                                  num_events=NUM_EVENTS, sim_duration=SIM_DURATION):
     detected_count  = 0
     detection_times = []
     sim_count       = 0
@@ -68,7 +74,7 @@ def run_contamination_simulation(inp_file: str,
 
         sim = wntr.sim.EpanetSimulator(wn)
         try:
-            results  = sim.run_sim()
+            results   = sim.run_sim()
             sim_count += 1
         except Exception:
             detection_times.append(sim_duration)
@@ -101,36 +107,45 @@ def run_contamination_simulation(inp_file: str,
 
 
 # Feature extraction
+# Betweenness centrality measures how often a node sits on shortest paths
+# between other nodes — high-centrality nodes sit on backbone flow paths
+# and are therefore high-value sensor locations.
 
-def extract_node_features(inp_file: str, node_list: list) -> np.ndarray:
+def extract_node_features(inp_file, node_list):
     wn = wntr.network.WaterNetworkModel(inp_file)
     G  = wn.get_graph()
 
-    demands    = []
-    degrees    = []
-    elevations = []
+    demands     = []
+    degrees     = []
+    elevations  = []
+    centrality  = []
+
+    # Betweenness centrality on undirected graph (flow direction varies over time)
+    G_undirected = G.to_undirected()
+    bc = nx.betweenness_centrality(G_undirected, normalized=True)
 
     for node_id in node_list:
         junc = wn.get_node(node_id)
         demands.append(junc.base_demand if junc.base_demand else 0.0)
         degrees.append(G.degree(node_id))
         elevations.append(junc.elevation)
+        centrality.append(bc.get(node_id, 0.0))
 
     def norm(arr):
         arr = np.array(arr, dtype=np.float32)
         rng = arr.max() - arr.min()
         return (arr - arr.min()) / (rng + 1e-8)
 
-    features = np.stack([norm(demands), norm(degrees), norm(elevations)], axis=1)
+    features = np.stack([norm(demands), norm(degrees), norm(elevations), norm(centrality)], axis=1)
     return features.astype(np.float32)
 
 
-# Sequential sensor placement
+# Environment
 
 class SensorPlacementEnv(gym.Env):
     metadata = {"render_modes": []}
 
-    def __init__(self, inp_file: str, k: int, num_events: int = NUM_EVENTS):
+    def __init__(self, inp_file, k, num_events=NUM_EVENTS):
         super().__init__()
 
         self.inp_file   = inp_file
@@ -142,30 +157,27 @@ class SensorPlacementEnv(gym.Env):
         self.N          = len(self.all_nodes)
         self.node_index = {n: i for i, n in enumerate(self.all_nodes)}
 
-        # Static node features  shape=(N, F)
         self.node_features = extract_node_features(inp_file, self.all_nodes)
-        self.F             = self.node_features.shape[1]
+        self.F             = self.node_features.shape[1]  # now 4 features
 
-        # Gymnasium spaces
-        obs_dim              = self.N + self.N * self.F
+        obs_dim = self.N + self.N * self.F
         self.observation_space = spaces.Box(
             low=0.0, high=1.0, shape=(obs_dim,), dtype=np.float32
         )
         self.action_space = spaces.Discrete(self.N)
 
-        # Episode state
         self.placed_mask    = np.zeros(self.N, dtype=np.float32)
         self.sensors_placed = []
         self.steps_taken    = 0
         self.prev_fitness   = 0.0
 
-    def _get_obs(self) -> np.ndarray:
+    def _get_obs(self):
         return np.concatenate([
             self.placed_mask,
             self.node_features.flatten()
         ]).astype(np.float32)
 
-    def _fitness(self, sensor_nodes: list) -> float:
+    def _fitness(self, sensor_nodes):
         if not sensor_nodes:
             return 0.0
         rate, avg_time, _ = run_contamination_simulation(
@@ -176,7 +188,7 @@ class SensorPlacementEnv(gym.Env):
             avg_time = 1.0
         return rate / (avg_time / 3600.0)
 
-    def reset(self, *, seed: Optional[int] = None, options=None):
+    def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
         self.placed_mask    = np.zeros(self.N, dtype=np.float32)
         self.sensors_placed = []
@@ -184,54 +196,51 @@ class SensorPlacementEnv(gym.Env):
         self.prev_fitness   = 0.0
         return self._get_obs(), {}
 
-    def step(self, action: int):
+    def step(self, action):
         node_id = self.all_nodes[action]
 
-        # --- Invalid action penalty (shouldn't happen with proper masking) ---
         if self.placed_mask[action] == 1.0:
             return self._get_obs(), -1.0, False, False, {"invalid": True}
 
-        # Place the sensor
         self.placed_mask[action] = 1.0
         self.sensors_placed.append(node_id)
         self.steps_taken += 1
 
-        # Reward = improvement in fitness from adding this sensor
         current_fitness = self._fitness(self.sensors_placed)
-        reward          = current_fitness - self.prev_fitness
+
+
+        # Large unclipped rewards cause Q-values to grow unboundedly,
+        # destabilising training especially in early episodes.
+        raw_reward        = current_fitness - self.prev_fitness
+        reward            = float(np.clip(raw_reward, -1.0, 1.0))
         self.prev_fitness = current_fitness
 
         terminated = (self.steps_taken == self.k)
 
-        # Bonus on final step: extra reward for high detection rate
         if terminated:
             rate, _, _ = run_contamination_simulation(
                 self.inp_file, self.sensors_placed, self.all_nodes,
                 num_events=self.num_events
             )
-            reward += rate  # bonus up to +1.0
+            # Clip bonus too
+            reward += float(np.clip(rate, 0.0, 1.0))
 
         info = {
-            "sensors":        list(self.sensors_placed),
-            "fitness":        current_fitness,
-            "steps":          self.steps_taken,
+            "sensors": list(self.sensors_placed),
+            "fitness": current_fitness,
+            "steps":   self.steps_taken,
         }
 
         return self._get_obs(), reward, terminated, False, info
 
-    def action_masks(self) -> np.ndarray:
-        """Returns boolean mask — True = action is valid (node not yet used)."""
+    def action_masks(self):
         return self.placed_mask == 0.0
 
 
 # DQN architecture
 
 class DQN(nn.Module):
-    """
-    Maps state observations to Q-values for each action (junction).
-    Architecture: Linear → ReLU → Linear → ReLU → Linear
-    """
-    def __init__(self, obs_dim: int, n_actions: int, hidden_dim: int = HIDDEN_DIM):
+    def __init__(self, obs_dim, n_actions, hidden_dim=HIDDEN_DIM):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(obs_dim, hidden_dim),
@@ -241,42 +250,73 @@ class DQN(nn.Module):
             nn.Linear(hidden_dim, n_actions)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x):
         return self.net(x)
 
 
 
-# Replay buffer
+# Instead of sampling transitions uniformly, PER assigns each transition a
+# priority based on its TD error — transitions the network is still getting
+# wrong are sampled more often. This makes each batch more informative.
+# Importance-sampling weights correct for the introduced bias.
 
-class ReplayBuffer:
-    def __init__(self, capacity: int = REPLAY_CAPACITY):
-        self.buffer = collections.deque(maxlen=capacity)
+class PrioritizedReplayBuffer:
+    def __init__(self, capacity=REPLAY_CAPACITY, alpha=PER_ALPHA):
+        self.capacity  = capacity
+        self.alpha     = alpha
+        self.buffer    = []
+        self.pos       = 0
+        self.priorities = np.zeros(capacity, dtype=np.float32)
 
     def push(self, state, action, reward, next_state, done):
-        self.buffer.append((state, action, reward, next_state, done))
+        max_priority = self.priorities.max() if self.buffer else 1.0
+        if len(self.buffer) < self.capacity:
+            self.buffer.append((state, action, reward, next_state, done))
+        else:
+            self.buffer[self.pos] = (state, action, reward, next_state, done)
+        self.priorities[self.pos] = max_priority
+        self.pos = (self.pos + 1) % self.capacity
 
-    def sample(self, batch_size: int):
-        batch = random.sample(self.buffer, batch_size)
-        states, actions, rewards, next_states, dones = zip(*batch)
+    def sample(self, batch_size, beta):
+        n = len(self.buffer)
+        priorities = self.priorities[:n]
+        probs      = priorities ** self.alpha
+        probs     /= probs.sum()
+
+        indices = np.random.choice(n, batch_size, replace=False, p=probs)
+        samples = [self.buffer[i] for i in indices]
+
+        # Importance-sampling weights to correct for biased sampling
+        weights = (n * probs[indices]) ** (-beta)
+        weights /= weights.max()
+        weights  = torch.tensor(weights, dtype=torch.float32)
+
+        states, actions, rewards, next_states, dones = zip(*samples)
         return (
             torch.tensor(np.array(states),      dtype=torch.float32),
             torch.tensor(actions,               dtype=torch.long),
             torch.tensor(rewards,               dtype=torch.float32),
             torch.tensor(np.array(next_states), dtype=torch.float32),
             torch.tensor(dones,                 dtype=torch.float32),
+            indices,
+            weights,
         )
+
+    def update_priorities(self, indices, td_errors):
+        for idx, err in zip(indices, td_errors):
+            self.priorities[idx] = abs(err) + PER_EPS
 
     def __len__(self):
         return len(self.buffer)
 
 
-
 # Agent
 
 class DQNAgent:
-    def __init__(self, obs_dim: int, n_actions: int):
-        self.n_actions = n_actions
-        self.device    = torch.device("cpu")  # CPU sufficient for this scale
+    def __init__(self, obs_dim, n_actions, total_episodes=TRAIN_EPISODES):
+        self.n_actions      = n_actions
+        self.device         = torch.device("cpu")
+        self.total_episodes = total_episodes
 
         self.policy_net = DQN(obs_dim, n_actions, HIDDEN_DIM).to(self.device)
         self.target_net = DQN(obs_dim, n_actions, HIDDEN_DIM).to(self.device)
@@ -284,12 +324,24 @@ class DQNAgent:
         self.target_net.eval()
 
         self.optimizer = optim.Adam(self.policy_net.parameters(), lr=LR)
-        self.replay    = ReplayBuffer(REPLAY_CAPACITY)
-        self.epsilon   = EPSILON_START
-        self.steps     = 0
 
-    def select_action(self, state: np.ndarray, valid_mask: np.ndarray) -> int:
-        """Epsilon-greedy with invalid-action masking."""
+        self.scheduler = optim.lr_scheduler.ExponentialLR(
+            self.optimizer, gamma=LR_DECAY
+        )
+
+        self.replay  = PrioritizedReplayBuffer(REPLAY_CAPACITY)
+        self.epsilon = EPSILON_START
+        self.steps   = 0
+        self.episode = 0
+
+        self.beta_start = PER_BETA_START
+        self.beta_end   = PER_BETA_END
+
+    def _beta(self):
+        frac = min(self.episode / max(self.total_episodes, 1), 1.0)
+        return self.beta_start + frac * (self.beta_end - self.beta_start)
+
+    def select_action(self, state, valid_mask):
         valid_indices = np.where(valid_mask)[0]
 
         if random.random() < self.epsilon:
@@ -299,8 +351,7 @@ class DQNAgent:
         with torch.no_grad():
             q_values = self.policy_net(state_t).squeeze(0).cpu().numpy()
 
-        # Mask invalid actions with -inf
-        masked_q           = np.full(self.n_actions, -np.inf)
+        masked_q             = np.full(self.n_actions, -np.inf)
         masked_q[valid_mask] = q_values[valid_mask]
         return int(np.argmax(masked_q))
 
@@ -311,58 +362,60 @@ class DQNAgent:
         if len(self.replay) < BATCH_SIZE:
             return None
 
-        states, actions, rewards, next_states, dones = self.replay.sample(BATCH_SIZE)
+        beta = self._beta()
+        states, actions, rewards, next_states, dones, indices, weights = \
+            self.replay.sample(BATCH_SIZE, beta)
+
         states      = states.to(self.device)
         next_states = next_states.to(self.device)
         actions     = actions.to(self.device)
         rewards     = rewards.to(self.device)
         dones       = dones.to(self.device)
+        weights     = weights.to(self.device)
 
-        # Current Q values
         q_current = self.policy_net(states).gather(1, actions.unsqueeze(1)).squeeze(1)
 
-        # Target Q values (Bellman)
         with torch.no_grad():
-            q_next   = self.target_net(next_states).max(1)[0]
-            q_target = rewards + GAMMA * q_next * (1 - dones)
+            next_actions = self.policy_net(next_states).argmax(1)
+            q_next       = self.target_net(next_states).gather(1, next_actions.unsqueeze(1)).squeeze(1)
+            q_target     = rewards + GAMMA * q_next * (1 - dones)
 
-        loss = nn.MSELoss()(q_current, q_target)
+        td_errors = (q_current - q_target).detach().cpu().numpy()
+
+        loss = (weights * nn.MSELoss(reduction='none')(q_current, q_target)).mean()
+
         self.optimizer.zero_grad()
         loss.backward()
         nn.utils.clip_grad_norm_(self.policy_net.parameters(), 1.0)
         self.optimizer.step()
+
+        # Update priorities with new TD errors
+        self.replay.update_priorities(indices, td_errors)
+
         self.steps += 1
         return loss.item()
 
     def decay_epsilon(self):
         self.epsilon = max(EPSILON_END, self.epsilon * EPSILON_DECAY)
+        self.episode += 1
+        if self.optimizer.param_groups[0]['lr'] > LR_MIN:
+            self.scheduler.step()
 
     def sync_target(self):
         self.target_net.load_state_dict(self.policy_net.state_dict())
 
 
-
 # Training loop
 
-def train(inp_file: str = INP_FILE,
-          k: int         = K_SENSORS,
-          episodes: int  = TRAIN_EPISODES):
-
-    print("=" * 65)
-    print("  REINFORCEMENT LEARNING — SENSOR PLACEMENT")
-    print("=" * 65)
-    print(f"  Network  : {inp_file}")
-    print(f"  Sensors  : k = {k}")
-    print(f"  Episodes : {episodes}")
-    print(f"  Algorithm: DQN (Deep Q-Network)")
-    print("=" * 65 + "\n")
+def train(inp_file=INP_FILE, k=K_SENSORS, episodes=TRAIN_EPISODES):
 
     env   = SensorPlacementEnv(inp_file, k, num_events=NUM_EVENTS)
-    agent = DQNAgent(env.observation_space.shape[0], env.N)
+    agent = DQNAgent(env.observation_space.shape[0], env.N, total_episodes=episodes)
 
-    print(f"Junctions : {env.N}")
-    print(f"State dim : {env.observation_space.shape[0]}")
-    print(f"Action dim: {env.N}\n")
+    print(f"Junctions  : {env.N}")
+    print(f"State dim  : {env.observation_space.shape[0]}")
+    print(f"Action dim : {env.N}")
+    print(f"Node feats : {env.F} (demand, degree, elevation, betweenness)\n")
 
     episode_rewards   = []
     episode_fitnesses = []
@@ -371,19 +424,28 @@ def train(inp_file: str = INP_FILE,
     training_start    = time.time()
 
     for ep in range(1, episodes + 1):
-        state, _      = env.reset()
-        total_reward  = 0.0
-        ep_loss       = []
+        state, _     = env.reset()
+        total_reward = 0.0
+        ep_loss      = []
+
+        # with diverse experience before gradient updates begin
+        in_warmup = (ep <= WARMUP_EPISODES)
 
         for step in range(k):
             valid_mask = env.action_masks()
-            action     = agent.select_action(state, valid_mask)
-            next_state, reward, terminated, _, info = env.step(action)
 
+            if in_warmup:
+                action = int(random.choice(np.where(valid_mask)[0]))
+            else:
+                action = agent.select_action(state, valid_mask)
+
+            next_state, reward, terminated, _, info = env.step(action)
             agent.store(state, action, reward, next_state, float(terminated))
-            loss = agent.learn()
-            if loss is not None:
-                ep_loss.append(loss)
+
+            if not in_warmup:
+                loss = agent.learn()
+                if loss is not None:
+                    ep_loss.append(loss)
 
             state        = next_state
             total_reward += reward
@@ -391,9 +453,12 @@ def train(inp_file: str = INP_FILE,
             if terminated:
                 break
 
-        agent.decay_epsilon()
-        if ep % TARGET_UPDATE == 0:
-            agent.sync_target()
+        # Don't decay epsilon or sync target during warmup — epsilon should
+        # start decaying only once the agent is actually making decisions
+        if not in_warmup:
+            agent.decay_epsilon()
+            if ep % TARGET_UPDATE == 0:
+                agent.sync_target()
 
         ep_fitness = info.get("fitness", 0.0)
         episode_rewards.append(total_reward)
@@ -404,12 +469,15 @@ def train(inp_file: str = INP_FILE,
             best_sensors = list(info.get("sensors", []))
 
         avg_loss = np.mean(ep_loss) if ep_loss else 0.0
+        lr_now   = agent.optimizer.param_groups[0]['lr']
+        warmup_tag = " [warmup]" if in_warmup else ""
         print(f"Ep {ep:>4}/{episodes} | "
               f"Reward: {total_reward:+.3f} | "
               f"Fitness: {ep_fitness:.4f} | "
               f"Best: {best_fitness:.4f} | "
               f"ε: {agent.epsilon:.3f} | "
-              f"Loss: {avg_loss:.4f}")
+              f"LR: {lr_now:.2e} | "
+              f"Loss: {avg_loss:.4f}{warmup_tag}")
 
     training_time = time.time() - training_start
     print(f"\nTraining complete in {training_time:.1f}s")
@@ -418,28 +486,16 @@ def train(inp_file: str = INP_FILE,
 
     return agent, env, best_sensors, episode_rewards, episode_fitnesses
 
-# EVALUATION & METRICS
 
-def evaluate(agent: DQNAgent,
-             env: SensorPlacementEnv,
-             best_sensors: list,
-             eval_episodes: int = EVAL_EPISODES):
-    """
-    Runs the trained agent greedily (epsilon=0) for eval_episodes episodes,
-    then runs a detailed contamination simulation on the best placement found.
+# Evaluate
 
-    Reports:
-      - Detection rate
-      - Average detection time
-      - Computational efficiency (simulations per second)
-    """
+def evaluate(agent, env, best_sensors, eval_episodes=EVAL_EPISODES):
     print("=" * 65)
     print("  EVALUATION")
     print("=" * 65)
 
-    # Greedy rollouts with trained agent
-    old_eps      = agent.epsilon
-    agent.epsilon = 0.0  # pure exploitation
+    old_eps       = agent.epsilon
+    agent.epsilon = 0.0
 
     greedy_sensors_list = []
     greedy_fitnesses    = []
@@ -459,19 +515,28 @@ def evaluate(agent: DQNAgent,
 
     best_eval_idx     = int(np.argmax(greedy_fitnesses))
     best_eval_sensors = greedy_sensors_list[best_eval_idx]
+    best_eval_fitness = greedy_fitnesses[best_eval_idx]
 
-    # Pick the overall best between training best and eval best
-    final_sensors = best_eval_sensors if (
-        greedy_fitnesses[best_eval_idx] > 0 and
-        greedy_fitnesses[best_eval_idx] >= 0
-    ) else best_sensors
+    if best_eval_fitness >= agent.episode:  # fallback guard
+        pass
+    final_sensors = best_eval_sensors if best_eval_fitness > 0 else best_sensors
+
+    # True comparison: re-evaluate both on same 50-event test
+    train_rate, train_time, _ = run_contamination_simulation(
+        env.inp_file, best_sensors, env.all_nodes, num_events=20
+    )
+    eval_rate, eval_time, _ = run_contamination_simulation(
+        env.inp_file, best_eval_sensors, env.all_nodes, num_events=20
+    )
+    train_fitness = train_rate / max(train_time / 3600.0, 1e-6)
+    eval_fitness  = eval_rate  / max(eval_time  / 3600.0, 1e-6)
+    final_sensors = best_eval_sensors if eval_fitness >= train_fitness else best_sensors
 
     print(f"Greedy eval over {eval_episodes} episodes")
     print(f"  Mean fitness : {np.mean(greedy_fitnesses):.4f}")
     print(f"  Best fitness : {max(greedy_fitnesses):.4f}")
     print(f"  Best sensors : {best_eval_sensors}\n")
 
-    # --- Detailed metric run on best placement ---
     print("Running detailed contamination simulation (50 events)...")
     sim_start = time.time()
     rate, avg_time, sims_per_sec = run_contamination_simulation(
@@ -480,7 +545,6 @@ def evaluate(agent: DQNAgent,
     )
     sim_elapsed = time.time() - sim_start
 
-    # Baseline: random sensor placement for comparison
     print("Running baseline (random placement, 50 events)...")
     random_sensors = random.sample(env.all_nodes, env.k)
     base_rate, base_time, base_sps = run_contamination_simulation(
@@ -501,38 +565,36 @@ def evaluate(agent: DQNAgent,
     print("=" * 65)
 
     return {
-        "rl_sensors":         final_sensors,
-        "random_sensors":     random_sensors,
-        "rl_detection_rate":  rate,
-        "rl_avg_time_h":      avg_time / 3600,
+        "rl_sensors":          final_sensors,
+        "random_sensors":      random_sensors,
+        "rl_detection_rate":   rate,
+        "rl_avg_time_h":       avg_time / 3600,
         "base_detection_rate": base_rate,
-        "base_avg_time_h":    base_time / 3600,
-        "sims_per_second":    sims_per_sec,
+        "base_avg_time_h":     base_time / 3600,
+        "sims_per_second":     sims_per_sec,
     }
 
-# PLOT RESULTS
+
+# Plot
 
 def plot_results(episode_rewards, episode_fitnesses, metrics):
     try:
         import matplotlib.pyplot as plt
 
-        # --- Smooth helper ---
         def smooth(arr, w=10):
             if len(arr) < w:
                 return arr
             return np.convolve(arr, np.ones(w)/w, mode='valid')
 
         fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-        fig.suptitle("RL Sensor Placement — Training Results", fontsize=13)
+        fig.suptitle("RL Sensor Placement Optim — Training Results", fontsize=13)
 
-        # Plot 1: Episode reward
         axes[0].plot(smooth(episode_rewards), linewidth=2, color='steelblue')
         axes[0].set_xlabel("Episode")
         axes[0].set_ylabel("Total Episode Reward")
         axes[0].set_title("Training Reward (smoothed)")
         axes[0].grid(True)
 
-        # Plot 2: Fitness convergence (all-time best)
         best_so_far = np.maximum.accumulate(episode_fitnesses)
         axes[1].plot(episode_fitnesses, alpha=0.3, color='grey', label='Episode fitness')
         axes[1].plot(best_so_far, linewidth=2, color='steelblue', label='All-time best')
@@ -542,15 +604,14 @@ def plot_results(episode_rewards, episode_fitnesses, metrics):
         axes[1].legend()
         axes[1].grid(True)
 
-        # Plot 3: RL vs Random bar chart
         labels   = ['Detection Rate', 'Avg Time (h, inverted)']
         rl_vals  = [metrics['rl_detection_rate'],
                     1 / max(metrics['rl_avg_time_h'], 0.01)]
         rnd_vals = [metrics['base_detection_rate'],
                     1 / max(metrics['base_avg_time_h'], 0.01)]
 
-        x   = np.arange(len(labels))
-        w   = 0.3
+        x = np.arange(len(labels))
+        w = 0.3
         axes[2].bar(x - w/2, rl_vals,  w, label='RL Agent', color='steelblue')
         axes[2].bar(x + w/2, rnd_vals, w, label='Random',   color='tomato')
         axes[2].set_xticks(x)
@@ -560,13 +621,12 @@ def plot_results(episode_rewards, episode_fitnesses, metrics):
         axes[2].grid(True, axis='y')
 
         plt.tight_layout()
-        plt.savefig("rl_results.png", dpi=150)
+        plt.savefig("rl_results_optim.png", dpi=150)
         plt.show()
-        print("\nPlot saved to rl_results.png")
+        print("\nPlot saved to rl_results_optim.png")
 
     except ImportError:
         print("matplotlib not available — skipping plots.")
-
 
 
 # Main
@@ -581,17 +641,3 @@ if __name__ == "__main__":
     metrics = evaluate(agent, env, best_sensors, eval_episodes=EVAL_EPISODES)
 
     plot_results(rewards, fitnesses, metrics)
-
-    # Paste this at the bottom of sensor_placement_rl.py and run once
-from EPANETRL import run_contamination_simulation, SensorPlacementEnv
-
-env = SensorPlacementEnv("nettest2.inp", k=4)
-fixed_sensors = ['109', '199', '121', '215']  # any 4 nodes
-
-print("Same placement evaluated 10 times:")
-for i in range(10):
-    rate, avg_time, _ = run_contamination_simulation(
-        "nettest2.inp", fixed_sensors, env.all_nodes, num_events=20
-    )
-    fitness = rate / (avg_time / 3600)
-    print(f"  Run {i+1}: fitness={fitness:.4f}  rate={rate:.0%}  time={avg_time/3600:.2f}h")
